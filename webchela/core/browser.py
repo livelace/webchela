@@ -1,5 +1,6 @@
 import json
 import os
+import psutil
 import re
 import time
 import random
@@ -69,6 +70,7 @@ class GenericBrowser:
         self.display = None
         self.keep_temp = None
         self.profile_dir = None
+        self.terminated = False
 
         _, self.x, self.y = is_browser_geometry(
             "", request.browser.geometry, config.params.default.browser_geometry)
@@ -524,13 +526,77 @@ class GenericBrowser:
 
         return {self.order: chunks}
 
-    def __del__(self):
+    def process(self, urls, cookies, screenshots, scripts) -> dict:
+        try:
+            if self.create_browser():
+                return self.fetch(urls, cookies, screenshots, scripts)
+            else:
+                return {}
+        finally:
+            # Deterministic cleanup: __del__ based cleanup might never run
+            # (exceptions, reference cycles, hung jobs), while a hung or broken
+            # chrome session keeps rendering into the shared X server and pins
+            # driver/display/seleniumwire resources until daemon restart.
+            self.terminate()
+
+    def _browser_pid(self):
+        try:
+            return self.browser.service.process.pid
+        except Exception:
+            return None
+
+    def _kill_process_tree(self, pid):
+        if not pid:
+            return
+
+        try:
+            parent = psutil.Process(pid)
+            children = parent.children(recursive=True)
+
+            for child in children:
+                try:
+                    child.kill()
+                except psutil.Error:
+                    pass
+
+            _, alive = psutil.wait_procs(children, timeout=5)
+
+            for child in alive:
+                logger.warning("[{}][{}] Process {} refused to die".format(
+                    self.request.client_id, self.task_hash, child.pid))
+
+            try:
+                parent.kill()
+            except psutil.Error:
+                pass
+
+            parent.wait(timeout=5)
+        except psutil.NoSuchProcess:
+            pass
+
+        except Exception as e:
+            logger.debug("[{}][{}] Cannot kill process tree {}: {}".format(
+                self.request.client_id, self.task_hash, pid, e))
+
+    def terminate(self):
+        # Might be called twice (finally and __del__), guard against that.
+        if self.terminated:
+            return
+
+        self.terminated = True
+
+        pid = self._browser_pid()
+
         if self.browser:
             try:
                 self.browser.quit()
             except Exception as e:
                 logger.error("[{}][{}] Cannot close browser properly: {}".format(
                     self.request.client_id, self.task_hash, e))
+
+        # Quit might hang or fail (dead chromedriver/browser, hung HTTP call):
+        # make sure nothing survives and keeps rendering into X server.
+        self._kill_process_tree(pid)
 
         if self.display:
             try:
@@ -545,6 +611,12 @@ class GenericBrowser:
             except Exception as e:
                 logger.error("[{}][{}] Cannot clean temporary directory properly: {}".format(
                     self.request.client_id, self.task_hash, e))
+
+        logger.debug("[{}][{}] Job order {} resources terminated.".format(
+            self.request.client_id, self.task_hash, self.order))
+
+    def __del__(self):
+        self.terminate()
 
 
 class ChromeGenericBrowser(GenericBrowser):
@@ -647,15 +719,6 @@ class ChromeGenericBrowser(GenericBrowser):
         self.browser.set_script_timeout(self.request.script_timeout)
 
         return True
-
-    def process(self, urls, cookies, screenshots, scripts) -> dict:
-        if self.create_browser():
-            return self.fetch(urls, cookies, screenshots, scripts)
-        else:
-            return {}
-
-    def __del__(self):
-        super(ChromeGenericBrowser, self).__del__()
 
 
 class FirefoxGenericBrowser(GenericBrowser):
@@ -760,12 +823,3 @@ class FirefoxGenericBrowser(GenericBrowser):
         self.browser.set_script_timeout(self.request.script_timeout)
 
         return True
-
-    def process(self, urls, cookies, screenshots, scripts) -> dict:
-        if self.create_browser():
-            return self.fetch(urls, cookies, screenshots, scripts)
-        else:
-            return {}
-
-    def __del__(self):
-        super(FirefoxGenericBrowser, self).__del__()

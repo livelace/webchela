@@ -23,6 +23,13 @@ from webchela.core.utils import get_load, gen_hash, split_items, human_size, exi
 from webchela.core.validate import is_browser_type
 from webchela.core.vars import DEFAULT_LOG_FORMAT, APP_NAME, APP_VERSION
 
+# Hard timeout for selenium HTTP calls to the driver (chromedriver/geckodriver).
+# Without it a hung driver blocks the job thread forever: no cleanup runs,
+# browser processes keep rendering into the shared X server (Xorg memory grows),
+# driver/seleniumwire resources stay pinned and daemon RSS creeps up.
+from selenium.webdriver.remote.remote_connection import RemoteConnection
+RemoteConnection.set_timeout(120)
+
 config = Config()
 logger = logging.getLogger("webchela.server")
 coloredlogs.install(fmt=DEFAULT_LOG_FORMAT, level=config.params.default.log_level)
@@ -263,6 +270,13 @@ class Server(webchela_pb2_grpc.ServerServicer):
         # Clean jobs (if task timeout, for instance).
         executor.shutdown(wait=False)
 
+        # Jobs that are still running at this point are already timed out but
+        # their threads might be stuck on selenium HTTP calls. Resources they
+        # have created (browser processes rendering into X server, virtual
+        # displays, drivers, seleniumwire storages) are cleaned up inside
+        # jobs themselves (browser.terminate in finally) once the stuck call
+        # times out. Nothing else is safe to kill from this thread.
+
         # Assemble ordered results in chunks.
         chunks = []
 
@@ -273,8 +287,9 @@ class Server(webchela_pb2_grpc.ServerServicer):
 
         logger.info("[{}][{}] Task completed. Total: chunks: {}.".format(request.client_id, task_hash, len(chunks)))
 
-        # # Explicitly free and clean resources.
-        # gc.collect()
+        # Free results (page bodies, base64 screenshots) before streaming:
+        # RunTask generator holds references until client consumes everything.
+        results.clear()
 
         # Return ordered data to client.
         for chunk in chunks:
