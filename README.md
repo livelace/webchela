@@ -49,6 +49,98 @@ user@localhost / $ docker run --privileged -p 50051:50051 -ti --rm -v /dev/shm:/
 
 **Use gosquito [configuration example](https://github.com/livelace/gosquito/blob/master/docs/plugins/process/webchela.md)**
 
+### MCP server (for LLM agents):
+
+webchela ships an MCP (Model Context Protocol) server that exposes browser automation to LLM agents
+(Claude Desktop, Claude Code, and other MCP clients) without a gRPC client of their own.
+The MCP server talks to a running webchela daemon via gRPC and provides two tools:
+
+* **`get_daemon_load`** — daemon load: cpu percent, free memory, scheduling score.
+* **`visit_pages`** — visit one or more URLs in a real browser: page title, status code,
+  content type, page body (truncated to fit the agent context), optional screenshots
+  (returned as images) and scripts. Accepts cookies, browser type/geometry, proxy
+  and tab options per call.
+
+**Start MCP server (stdio, default)**
+
+```shell script
+user@localhost / $ pip install -r requirements.txt
+user@localhost / $ WEBCHELA_GRPC_TARGET=localhost:50051 python -m webchela.mcp
+```
+
+**Start MCP server (streamable HTTP with token auth)**
+
+```shell script
+user@localhost / $ WEBCHELA_MCP_TRANSPORT=http \
+    WEBCHELA_MCP_HTTP_TOKEN=<token> \
+    WEBCHELA_MCP_HTTP_PORT=8080 \
+    python -m webchela.mcp
+```
+
+Requests without `Authorization: Bearer <token>` get `401`. The server refuses to start
+in http mode without a token.
+
+**Configuration (environment variables, all optional; CLI flags `--grpc-target`, `--transport`, ... mirror them):**
+
+| Variable | Default | Description |
+|---|---|---|
+| `WEBCHELA_GRPC_TARGET` | `localhost:50051` | webchela daemon gRPC address |
+| `WEBCHELA_MCP_TRANSPORT` | `stdio` | `stdio` or `http` |
+| `WEBCHELA_MCP_HTTP_HOST` | `127.0.0.1` | bind address for http transport |
+| `WEBCHELA_MCP_HTTP_PORT` | `8080` | port for http transport |
+| `WEBCHELA_MCP_HTTP_TOKEN` | — | required bearer token for http transport |
+| `WEBCHELA_MCP_MAX_CONCURRENT` | `2` | max parallel webchela tasks from MCP calls |
+| `WEBCHELA_MCP_QUEUE_TIMEOUT` | `30` | seconds to wait for a free task slot |
+| `WEBCHELA_MCP_TASK_TIMEOUT` | `300` | seconds for a whole webchela task |
+| `WEBCHELA_MCP_MAX_BODY_CHARS` | `20000` | page body truncation for agent context |
+
+**Claude Desktop configuration example** (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "webchela": {
+      "command": "python",
+      "args": ["-m", "webchela.mcp"],
+      "env": {
+        "WEBCHELA_GRPC_TARGET": "localhost:50051"
+      }
+    }
+  }
+}
+```
+
+**Example tool calls (as the agent sees them):**
+
+```
+> get_daemon_load()
+{"cpu_load": 7, "mem_free": 68719476736, "score": 1}
+
+> visit_pages(urls=["https://example.com"], cookies=['{"name": "sid", "value": "abc", "domain": "example.com"}'],
+              return_body=true, return_screenshots=true, max_body_chars=5000)
+url: https://example.com
+title: Example Domain
+status_code: 200
+content_type: text/html
+body_truncated: false
+
+<!doctype html>...
+[image/png attachment]
+```
+
+**Verification (live daemon, e2e):**
+
+`python tests/unit/e2e_live_test.py` against a running daemon performs a full MCP-client
+session (stdio) and checks: `get_daemon_load` returns real metrics; `visit_pages` returns
+title/status/body for `https://example.com`; screenshots come back as valid PNG image content.
+
+Notes on daemon-side per-tab lists: webchela 1.8.2 indexes `cookies`, `scripts` and
+`screenshots` by tab position and prepends a blank-tab placeholder itself, so the MCP server
+pads empty lists with empty-string placeholders (a task with empty lists crashes inside the
+daemon) and requests screenshots in the daemon's selector format (`css:body` — full `<body>`
+element capture).
+
+
 ### Configuration example:
 
 ```toml

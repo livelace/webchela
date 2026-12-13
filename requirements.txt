@@ -10,6 +10,7 @@ humanfriendly==10.0
 mitmproxy==10.3.1
 protobuf==5.27.0
 psutil==5.9.1
+mcp>=1.9,<2
 pytest==6.2.5
 python-slugify==6.1.2
 selenium-wire==5.1.0
